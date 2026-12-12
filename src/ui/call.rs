@@ -64,7 +64,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let screen = screen.with_min_y(screen.top() + theme::titlebar_inset(ctx));
     egui::Area::new(egui::Id::new(SURFACE))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
@@ -369,10 +369,15 @@ fn live(
 
     let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
     if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(controls_row.top() - 20.0);
-        bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
+        devices_panel(
+            ui,
+            app,
+            call,
+            palette,
+            area,
+            controls_row.top() - 16.0,
+            remote.is_some(),
+        );
     }
 }
 
@@ -780,6 +785,9 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         };
         if control(ui, Icon::Volume2, fill, tint, &tip, live).clicked() {
             app.call_devices_open = !open;
+            if !open {
+                app.actions.push(Action::RefreshCallDevices);
+            }
         }
 
         let tip = gettext(locale, "Hang up");
@@ -798,9 +806,38 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     }
 }
 
-/// The microphone and speaker pickers. Each one rebinds a live stream, so
-/// what it shows is what is in use; nothing about the system changes.
-fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
+const PICKER_MIN: f32 = 150.0;
+const PICKER_MAX: f32 = 175.0;
+const PICKER_GAP: f32 = 10.0;
+const CARD_PAD: f32 = 20.0;
+
+/// Chooses horizontal or stacked device pickers and their width for `available_width`.
+pub(crate) fn device_picker_layout(available_width: f32, count: usize) -> (bool, f32) {
+    let count = count.max(1);
+    let gaps = (count - 1) as f32 * PICKER_GAP;
+    let needed_horizontal = count as f32 * PICKER_MIN + gaps + CARD_PAD;
+    if available_width >= needed_horizontal {
+        let width =
+            ((available_width - CARD_PAD - gaps) / count as f32).clamp(PICKER_MIN, PICKER_MAX);
+        (true, width)
+    } else {
+        let width = (available_width - CARD_PAD).clamp(140.0, 260.0);
+        (false, width)
+    }
+}
+
+/// The microphone, speaker, and (for video calls) camera pickers in a responsive card.
+/// Each one rebinds a live stream or seeds the choice before accepting; nothing about
+/// the system changes.
+fn devices_panel(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    area: Rect,
+    bottom_y: f32,
+    over_video: bool,
+) -> Rect {
     let locale = app.locale;
     let default_label = gettext(locale, "System default").into_owned();
     let microphones: Vec<(String, String)> = app
@@ -821,52 +858,152 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
         .iter()
         .map(|device| (device.id.clone(), device.label.clone()))
         .collect();
-    let mut actions = Vec::new();
-    {
-        let pickers = if call.video { 3.0 } else { 2.0 };
-        let width = pickers * PICKER + (pickers - 1.0) * 16.0;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-        Picker {
-            salt: "call-microphone",
-            icon: Icon::Mic,
-            title: &gettext(locale, "Microphone"),
-            default_label: &default_label,
-            current: call.microphone.as_deref(),
-            devices: &microphones,
-            palette,
-        }
-        .show(ui, &mut actions, Action::SetCallMicrophone);
-        ui.add_space(16.0);
-        Picker {
-            salt: "call-speaker",
-            icon: Icon::Volume2,
-            title: &gettext(locale, "Speaker"),
-            default_label: &default_label,
-            current: call.speaker.as_deref(),
-            devices: &speakers,
-            palette,
-        }
-        .show(ui, &mut actions, Action::SetCallSpeaker);
-        if call.video {
-            ui.add_space(16.0);
-            Picker {
-                salt: "call-camera",
-                icon: Icon::Video,
-                title: &gettext(locale, "Camera"),
-                default_label: &gettext(locale, "First camera"),
-                current: call.camera.as_deref(),
-                devices: &cameras,
-                palette,
-            }
-            .show(ui, &mut actions, Action::SetCallCameraDevice);
-        }
-    }
-    app.actions.extend(actions);
-}
 
-/// The width of one device picker, and the height of the row they make.
-const PICKER: f32 = 200.0;
-const PICKER_HEIGHT: f32 = 60.0;
+    let count = if call.video { 3 } else { 2 };
+    let (horizontal, picker_width) = device_picker_layout(area.width(), count);
+    let inner_width = if horizontal {
+        count as f32 * picker_width + (count - 1) as f32 * PICKER_GAP
+    } else {
+        picker_width
+    };
+    let (fill, stroke, title_color, label_color) = if over_video {
+        (
+            VIDEO_SCRIM,
+            egui::Stroke::new(1.0, Color32::from_white_alpha(40)),
+            Color32::WHITE,
+            Color32::from_white_alpha(220),
+        )
+    } else {
+        (
+            palette.surface,
+            egui::Stroke::new(1.0, palette.outline),
+            palette.text,
+            palette.secondary,
+        )
+    };
+
+    let mut actions = Vec::new();
+    let card_width = (inner_width + CARD_PAD).min(area.width());
+    let card_left = (area.center().x - card_width / 2.0).max(area.left());
+    let height_id = ui.id().with(("call-devices-height", horizontal, count));
+    let fallback_height = if horizontal {
+        96.0
+    } else if count >= 3 {
+        192.0
+    } else {
+        142.0
+    };
+    let card_height = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(height_id))
+        .unwrap_or(fallback_height);
+    let card_top = (bottom_y - card_height).max(area.top());
+    let region = Rect::from_min_max(
+        egui::pos2(card_left, card_top),
+        egui::pos2(
+            (card_left + card_width).min(area.right()),
+            bottom_y.max(card_top + 40.0),
+        ),
+    );
+    let response = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(region)
+            .layout(Layout::top_down(Align::LEFT)),
+        |ui| {
+            Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(inner_width);
+                        ui.set_max_width(inner_width);
+                        ui.horizontal(|ui| {
+                            theme::text(
+                                ui,
+                                gettext(locale, "Devices"),
+                                theme::semibold(12.5),
+                                title_color,
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let refresh_tip = gettext(locale, "Refresh devices").into_owned();
+                                if theme::icon_button(
+                                    ui,
+                                    Icon::Refresh,
+                                    14.0,
+                                    label_color,
+                                    title_color,
+                                    &refresh_tip,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(Action::RefreshCallDevices);
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let mic = Picker {
+                            salt: "call-microphone",
+                            icon: Icon::Mic,
+                            title: &gettext(locale, "Microphone"),
+                            default_label: &default_label,
+                            current: call.microphone.as_deref(),
+                            devices: &microphones,
+                            width: picker_width,
+                            label_color,
+                        };
+                        let spk = Picker {
+                            salt: "call-speaker",
+                            icon: Icon::Volume2,
+                            title: &gettext(locale, "Speaker"),
+                            default_label: &default_label,
+                            current: call.speaker.as_deref(),
+                            devices: &speakers,
+                            width: picker_width,
+                            label_color,
+                        };
+                        let cam_default = gettext(locale, "First camera");
+                        let cam = Picker {
+                            salt: "call-camera",
+                            icon: Icon::Video,
+                            title: &gettext(locale, "Camera"),
+                            default_label: &cam_default,
+                            current: call.camera.as_deref(),
+                            devices: &cameras,
+                            width: picker_width,
+                            label_color,
+                        };
+                        if horizontal {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = PICKER_GAP;
+                                mic.show(ui, &mut actions, Action::SetCallMicrophone);
+                                spk.show(ui, &mut actions, Action::SetCallSpeaker);
+                                if call.video {
+                                    cam.show(ui, &mut actions, Action::SetCallCameraDevice);
+                                }
+                            });
+                        } else {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                mic.show(ui, &mut actions, Action::SetCallMicrophone);
+                                spk.show(ui, &mut actions, Action::SetCallSpeaker);
+                                if call.video {
+                                    cam.show(ui, &mut actions, Action::SetCallCameraDevice);
+                                }
+                            });
+                        }
+                    });
+                })
+                .response
+                .rect
+        },
+    );
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(height_id, response.inner.height()));
+    app.actions.extend(actions);
+    response.inner
+}
 
 /// One device picker: its title with an icon, and what the machine has.
 struct Picker<'a> {
@@ -876,7 +1013,8 @@ struct Picker<'a> {
     default_label: &'a str,
     current: Option<&'a str>,
     devices: &'a [(String, String)],
-    palette: &'a Palette,
+    width: f32,
+    label_color: Color32,
 }
 
 impl Picker<'_> {
@@ -897,14 +1035,14 @@ impl Picker<'_> {
             .or_else(|| self.current.map(str::to_owned))
             .unwrap_or_else(|| self.default_label.to_owned());
         ui.vertical(|ui| {
-            ui.set_width(PICKER);
+            ui.set_width(self.width);
             ui.horizontal(|ui| {
-                theme::icon(ui, self.icon, 13.0, self.palette.secondary);
-                theme::text(ui, self.title, theme::medium(12.0), self.palette.secondary);
+                theme::icon(ui, self.icon, 13.0, self.label_color);
+                theme::text(ui, self.title, theme::medium(12.0), self.label_color);
             });
             egui::ComboBox::from_id_salt(self.salt)
                 .selected_text(label)
-                .width(PICKER)
+                .width(self.width)
                 .truncate()
                 .show_ui(ui, |ui| {
                     if ui
@@ -985,10 +1123,10 @@ fn ringing(
             faces(ui, palette, &joined);
         }
     });
-    bottom_row(ui, area, CONTROL + 26.0, |ui| {
-        let gap = 72.0;
+    let answer_row = bottom_row(ui, area, CONTROL + 26.0, |ui| {
+        let gap = 48.0_f32.min(((ui.available_width() - 3.0 * CONTROL) / 2.0).max(16.0));
         ui.spacing_mut().item_spacing.x = gap;
-        let width = 2.0 * CONTROL + gap;
+        let width = 3.0 * CONTROL + 2.0 * gap;
         ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
         let decline = gettext(locale, "Decline");
         if answer(
@@ -1003,6 +1141,19 @@ fn ringing(
         .clicked()
         {
             app.actions.push(Action::DeclineCall);
+        }
+        let open = app.call_devices_open;
+        let devices_label = gettext(locale, "Devices");
+        let (fill, tint) = if open {
+            (palette.text, palette.window)
+        } else {
+            (palette.surface_active, palette.text)
+        };
+        if answer(ui, Icon::Volume2, fill, tint, &devices_label, palette, true).clicked() {
+            app.call_devices_open = !open;
+            if !open {
+                app.actions.push(Action::RefreshCallDevices);
+            }
         }
         let accept = gettext(locale, "Accept");
         if answer(
@@ -1020,6 +1171,9 @@ fn ringing(
             app.actions.push(Action::AnswerCall);
         }
     });
+    if app.call_devices_open {
+        devices_panel(ui, app, call, palette, area, answer_row.top() - 16.0, false);
+    }
 }
 
 /// How many faces the ringing prompt shows before it counts the rest.
@@ -1172,11 +1326,16 @@ fn group_live(
     let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
     let mut bottom = controls_row.top() - 20.0;
     if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(controls_row.top() - 20.0);
-        let pickers = bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
-        bottom = pickers.top() - 16.0;
+        let pickers = devices_panel(
+            ui,
+            app,
+            call,
+            palette,
+            area,
+            controls_row.top() - 16.0,
+            false,
+        );
+        bottom = pickers.top() - 12.0;
     }
     // What moved under the call, between the tiles and the controls.
     let notes_height = notes_height(call);
@@ -1669,5 +1828,138 @@ mod tests {
         assert!((tall.width() - 1.0).abs() < 1e-6);
         assert!((tall.center().y - 0.5).abs() < 1e-6);
         assert!(tall.height() < 1.0);
+    }
+
+    #[test]
+    fn device_picker_layout_uses_rows_on_wide_windows_and_stacks_on_popout() {
+        assert_eq!(device_picker_layout(800.0, 2), (true, 175.0));
+        assert_eq!(device_picker_layout(800.0, 3), (true, 175.0));
+
+        let (horizontal_min_2, width_min_2) = device_picker_layout(292.0, 2);
+        assert!(!horizontal_min_2);
+        assert_eq!(width_min_2, 260.0);
+
+        let (horizontal_3, width_3) = device_picker_layout(362.0, 3);
+        assert!(!horizontal_3);
+        assert_eq!(width_3, 260.0);
+    }
+
+    #[test]
+    fn devices_button_and_picker_select_a_device_inside_call_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.call = Some(CallUpdate {
+            generation: 1,
+            chat: "1@s.whatsapp.net".to_owned(),
+            direction: crate::model::CallDirection::Outgoing,
+            video: true,
+            phase: CallPhase::Active,
+            started: Some(Instant::now()),
+            muted: false,
+            camera_on: false,
+            remote_video: false,
+            video_requested: false,
+            outcome: None,
+            peer_audio: None,
+            lost_devices: Vec::new(),
+            microphone: None,
+            speaker: None,
+            camera: None,
+            group: None,
+        });
+        app.call_devices = crate::calls::DeviceList {
+            microphones: vec![crate::calls::AudioDevice {
+                id: "mic-2".to_owned(),
+                label: "USB Mic".to_owned(),
+            }],
+            speakers: vec![crate::calls::AudioDevice {
+                id: "spk-2".to_owned(),
+                label: "USB Speaker".to_owned(),
+            }],
+            cameras: vec![crate::calls::CameraDevice {
+                id: "1".to_owned(),
+                label: "USB Camera".to_owned(),
+            }],
+        };
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let window = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0));
+        let run_frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::show(app, ui.ctx());
+            });
+            output.textures_delta.clear();
+        };
+
+        // Frame 1: draw live surface
+        run_frame(&mut app, Vec::new());
+
+        // Click the Devices button (3rd of 4 buttons in bottom controls row)
+        // Note: `controls` calls `ui.add_space(...)` with `item_spacing.x = CONTROL_GAP`,
+        // which shifts the row right by `CONTROL_GAP`.
+        let controls_y = window.bottom() - PADDING - CONTROL / 2.0;
+        let total_w = 4.0 * CONTROL + 3.0 * CONTROL_GAP;
+        let start_x = window.center().x - total_w / 2.0 + CONTROL_GAP;
+        let devices_btn = egui::pos2(
+            start_x + 2.0 * (CONTROL + CONTROL_GAP) + CONTROL / 2.0,
+            controls_y,
+        );
+        run_frame(&mut app, vec![egui::Event::PointerMoved(devices_btn)]);
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: devices_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: devices_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.call_devices_open,
+            "clicking Devices button opens the panel"
+        );
+
+        // Verify the Devices panel stays compact even on a maximized 1920x1080 window.
+        let large_area = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut panel_rect = Rect::NOTHING;
+        let call = app.call.clone().unwrap();
+        let palette = app.palette;
+        let mut large_output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(large_area),
+                ..Default::default()
+            },
+            |ui| {
+                panel_rect =
+                    super::devices_panel(ui, &mut app, &call, &palette, large_area, 960.0, false);
+            },
+        );
+        large_output.textures_delta.clear();
+        assert!(
+            panel_rect.width() <= 600.0
+                && panel_rect.height() <= 140.0
+                && panel_rect.bottom() <= 965.0
+                && panel_rect.top() >= 820.0,
+            "devices panel should stay compact and above controls when maximized, got {panel_rect:?}"
+        );
     }
 }

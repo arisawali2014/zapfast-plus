@@ -1551,6 +1551,7 @@ impl App {
                 app.settings.keep_chats_archived,
             ));
         }
+        app.sync_call_device_preferences();
         let login_waker = waker.clone();
         app.login_item.read(move || login_waker.wake());
         let _ = app.roster.save_to(&app.files, &app.dirs.accounts_file());
@@ -1919,6 +1920,7 @@ impl App {
             Some(app.dirs.cache.clone()),
         );
         app.sync_gb_to_workers();
+        app.sync_call_device_preferences();
         // A hand-edited speed snaps to a supported one, so a speed control
         // always shows the speed that plays.
         app.settings.voice_speed = app.player.set_speed(app.settings.voice_speed);
@@ -2219,6 +2221,11 @@ impl App {
         account.backend.send(Command::SetKeepChatsArchived(
             self.settings.keep_chats_archived,
         ));
+        account.backend.send(Command::SetCallDevicePreferences {
+            microphone: self.settings.call_microphone.clone(),
+            speaker: self.settings.call_speaker.clone(),
+            camera: self.settings.call_camera.clone(),
+        });
         self.account_before_adding = Some(self.account().id.clone());
         self.park_composer();
         self.clear_account_ui();
@@ -8467,6 +8474,7 @@ impl App {
                     self.storage_token += 1;
                     let token = self.storage_token;
                     self.backend.send(Command::LoadStorageStats { token });
+                    self.backend.send(Command::RefreshCallDevices);
                 }
                 // The Calls page reads the account's calls as it opens, and
                 // opens on the call history rather than the new-call list.
@@ -8538,6 +8546,7 @@ impl App {
             | Action::SetCallMicrophone(_)
             | Action::SetCallSpeaker(_)
             | Action::SetCallCameraDevice(_)
+            | Action::RefreshCallDevices
             | Action::LeaveCallSurface
             | Action::ReturnToCall
             | Action::ToggleCallFullscreen

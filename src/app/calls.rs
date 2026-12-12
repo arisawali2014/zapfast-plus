@@ -214,6 +214,17 @@ impl App {
             .is_some_and(|call| self.call_answering == Some(call.generation))
     }
 
+    /// Sends preferred call devices from settings to every account's backend.
+    pub(super) fn sync_call_device_preferences(&self) {
+        for account in &self.accounts {
+            account.backend.send(Command::SetCallDevicePreferences {
+                microphone: self.settings.call_microphone.clone(),
+                speaker: self.settings.call_speaker.clone(),
+                camera: self.settings.call_camera.clone(),
+            });
+        }
+    }
+
     /// Sends a command to the call's own account, whichever is on screen.
     pub(super) fn send_call_command(&self, command: Command) {
         if let Some(backend) = self.call_backend() {
@@ -363,6 +374,7 @@ impl App {
         self.call = Some(update);
         self.call_account = Some(account);
         if finished {
+            self.call_devices_open = false;
             if !was_live && self.call_surface_until.is_none() {
                 // Nothing was drawn for this call, so there is nothing to
                 // take down or say farewell to.
@@ -482,6 +494,7 @@ impl App {
         self.call_placed = None;
         self.call_rings = None;
         self.call_popped_out = false;
+        self.call_devices_open = false;
         self.drop_call_frames();
         self.sync_call_tone();
         self.request_call_repaint();
@@ -747,6 +760,9 @@ impl App {
             Action::StartVideoCall(chat) => self.place_call(chat, true),
             Action::SetCallCamera(on) => self.send_call_command(Command::SetCallCamera(on)),
             Action::SetCallCameraDevice(device) => {
+                self.settings.call_camera = device.clone();
+                self.mark_settings_dirty();
+                self.sync_call_device_preferences();
                 self.send_call_command(Command::SetCallCameraDevice(device));
             }
             Action::AnswerCall => {
@@ -767,10 +783,23 @@ impl App {
             }
             Action::SetCallMuted(muted) => self.send_call_command(Command::SetCallMuted(muted)),
             Action::SetCallMicrophone(device) => {
+                self.settings.call_microphone = device.clone();
+                self.mark_settings_dirty();
+                self.sync_call_device_preferences();
                 self.send_call_command(Command::SetCallMicrophone(device));
             }
             Action::SetCallSpeaker(device) => {
+                self.settings.call_speaker = device.clone();
+                self.mark_settings_dirty();
+                self.sync_call_device_preferences();
                 self.send_call_command(Command::SetCallSpeaker(device));
+            }
+            Action::RefreshCallDevices => {
+                if let Some(backend) = self.call_backend() {
+                    backend.send(Command::RefreshCallDevices);
+                } else {
+                    self.backend.send(Command::RefreshCallDevices);
+                }
             }
             Action::LeaveCallSurface => self.call_surface_hidden = true,
             // Returning to a locked chat's call cannot lift the lock on its
@@ -1687,5 +1716,67 @@ mod tests {
         assert!(!app.call_popped_out);
         assert!(!app.call_popout_open());
         assert!(app.call_surface_hidden);
+    }
+
+    #[test]
+    fn device_changes_persist_sync_preferences_and_refresh_devices() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        while commands.try_recv().is_ok() {}
+
+        app.handle_call_update(update(1, CallPhase::Active));
+
+        app.apply(Action::SetCallMicrophone(Some("mic-usb".to_owned())), &ctx);
+        app.apply(Action::SetCallSpeaker(Some("spk-desk".to_owned())), &ctx);
+        app.apply(
+            Action::SetCallCameraDevice(Some("cam-ext".to_owned())),
+            &ctx,
+        );
+        app.apply(Action::RefreshCallDevices, &ctx);
+
+        assert_eq!(app.settings.call_microphone.as_deref(), Some("mic-usb"));
+        assert_eq!(app.settings.call_speaker.as_deref(), Some("spk-desk"));
+        assert_eq!(app.settings.call_camera.as_deref(), Some("cam-ext"));
+
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            sent.push(command);
+        }
+        assert!(sent.iter().any(|cmd| matches!(
+            cmd,
+            Command::SetCallDevicePreferences {
+                microphone: Some(m),
+                speaker: Some(s),
+                camera: Some(c),
+            } if m == "mic-usb" && s == "spk-desk" && c == "cam-ext"
+        )));
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, Command::SetCallMicrophone(Some(m)) if m == "mic-usb"))
+        );
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, Command::SetCallSpeaker(Some(s)) if s == "spk-desk"))
+        );
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, Command::SetCallCameraDevice(Some(c)) if c == "cam-ext"))
+        );
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, Command::RefreshCallDevices))
+        );
+
+        app.apply(Action::Open(crate::model::Page::Settings), &ctx);
+        let mut on_settings = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            on_settings.push(command);
+        }
+        assert!(
+            on_settings
+                .iter()
+                .any(|cmd| matches!(cmd, Command::RefreshCallDevices))
+        );
     }
 }

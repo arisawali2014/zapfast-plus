@@ -8868,7 +8868,7 @@ dependencies = [
 
 [[package]]
 name = "zapfast"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "aes 0.9.3",
  "anyhow",
@@ -8958,6 +8958,7 @@ dependencies = [
  "webp-animation",
  "whatsapp-rust",
  "windows",
+ "windows-core",
  "windows-native-keyring-store",
  "windows-sys 0.60.2",
  "winit",

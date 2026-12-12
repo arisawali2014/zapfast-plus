@@ -669,8 +669,11 @@ async fn mic_pump(
                 requested = swaps.recv() => {
                     match requested {
                         Ok(next) => {
-                            log::info!("[CALL] microphone device changed to {next:?}");
                             target = next;
+                            while let Ok(newer) = swaps.try_recv() {
+                                target = newer;
+                            }
+                            log::info!("[CALL] microphone device changed to {target:?}");
                         }
                         Err(_) => return,
                     }
@@ -1048,8 +1051,11 @@ async fn play_pump(
                 requested = swaps.recv() => {
                     match requested {
                         Ok(next) => {
-                            log::info!("[CALL] speaker device changed to {next:?}");
                             target = next;
+                            while let Ok(newer) = swaps.try_recv() {
+                                target = newer;
+                            }
+                            log::info!("[CALL] speaker device changed to {target:?}");
                         }
                         Err(_) => finished = true,
                     }
@@ -1064,6 +1070,11 @@ async fn play_pump(
         drop(writer);
         if finished {
             return;
+        }
+        if swapped {
+            unplayed = 0;
+            while rx.try_recv().is_ok() {}
+            continue;
         }
         if stalled && accepted {
             restarts.fetch_add(1, Ordering::Relaxed);

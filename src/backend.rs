@@ -583,6 +583,12 @@ pub enum Command {
     SetCallCameraDevice(Option<String>),
     /// Lists the microphones, speakers and cameras the call screen offers.
     RefreshCallDevices,
+    /// Syncs the user's preferred call devices to this worker for future calls.
+    SetCallDevicePreferences {
+        microphone: Option<String>,
+        speaker: Option<String>,
+        camera: Option<String>,
+    },
     /// Reads the account's call entries for the Calls page.
     LoadCallLog,
     /// Sends a played receipt for a voice message.

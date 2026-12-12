@@ -576,6 +576,12 @@ pub struct Settings {
     pub window_y: Option<f32>,
     /// Whether the window was maximized when it last closed.
     pub window_maximized: bool,
+    /// Preferred microphone id for calls. `None` uses the system default.
+    pub call_microphone: Option<String>,
+    /// Preferred speaker id for calls. `None` uses the system default.
+    pub call_speaker: Option<String>,
+    /// Preferred camera id for video calls. `None` uses the first camera.
+    pub call_camera: Option<String>,
     /// GBWhatsApp-inspired privacy, productivity, media, status, and appearance features.
     #[serde(default)]
     pub gb: crate::gb::GbSettings,
@@ -638,6 +644,9 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            call_microphone: None,
+            call_speaker: None,
+            call_camera: None,
             gb: crate::gb::GbSettings::default(),
         }
     }
@@ -1603,5 +1612,25 @@ mod giphy_tests {
             assert_eq!(limit.applies(false), direct, "{limit:?} for direct chats");
             assert_eq!(limit.applies(true), group, "{limit:?} for groups");
         }
+    }
+
+    #[test]
+    fn preferred_call_devices_default_to_none_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.call_microphone, None);
+        assert_eq!(legacy.call_speaker, None);
+        assert_eq!(legacy.call_camera, None);
+
+        let chosen = Settings {
+            call_microphone: Some("mic-1".to_owned()),
+            call_speaker: Some("spk-2".to_owned()),
+            call_camera: Some("cam-0".to_owned()),
+            ..Settings::default()
+        };
+        let encoded = serde_json::to_string(&chosen).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.call_microphone.as_deref(), Some("mic-1"));
+        assert_eq!(decoded.call_speaker.as_deref(), Some("spk-2"));
+        assert_eq!(decoded.call_camera.as_deref(), Some("cam-0"));
     }
 }

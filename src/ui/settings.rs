@@ -795,6 +795,97 @@ fn sections(app: &App) -> Vec<Section> {
         notifications.row(title, description, |ui, app| sound_control(ui, app, true));
     }
 
+    let mut calls_section = Section::new(translated(locale, "Calls"));
+    calls_section.row(
+        translated(locale, "Microphone"),
+        translated(locale, "Input device used when placing or answering calls."),
+        |ui, app| {
+            let default_label = crate::i18n::gettext(app.locale, "System default").into_owned();
+            let current = app.settings.call_microphone.clone();
+            let devices: Vec<(String, String)> = app
+                .call_devices
+                .microphones
+                .iter()
+                .map(|device| (device.id.clone(), device.label.clone()))
+                .collect();
+            call_device_picker(
+                ui,
+                app,
+                "settings-call-microphone",
+                &default_label,
+                current.as_deref(),
+                &devices,
+                Action::SetCallMicrophone,
+            );
+        },
+    );
+    calls_section.row(
+        translated(locale, "Speaker"),
+        translated(
+            locale,
+            "Output device used when placing or answering calls.",
+        ),
+        |ui, app| {
+            let default_label = crate::i18n::gettext(app.locale, "System default").into_owned();
+            let current = app.settings.call_speaker.clone();
+            let devices: Vec<(String, String)> = app
+                .call_devices
+                .speakers
+                .iter()
+                .map(|device| (device.id.clone(), device.label.clone()))
+                .collect();
+            call_device_picker(
+                ui,
+                app,
+                "settings-call-speaker",
+                &default_label,
+                current.as_deref(),
+                &devices,
+                Action::SetCallSpeaker,
+            );
+        },
+    );
+    calls_section.row(
+        translated(locale, "Camera"),
+        translated(
+            locale,
+            "Camera used when starting or answering video calls.",
+        ),
+        |ui, app| {
+            let default_label = crate::i18n::gettext(app.locale, "First camera").into_owned();
+            let current = app.settings.call_camera.clone();
+            let devices: Vec<(String, String)> = app
+                .call_devices
+                .cameras
+                .iter()
+                .map(|device| (device.id.clone(), device.label.clone()))
+                .collect();
+            call_device_picker(
+                ui,
+                app,
+                "settings-call-camera",
+                &default_label,
+                current.as_deref(),
+                &devices,
+                Action::SetCallCameraDevice,
+            );
+        },
+    );
+    calls_section.row(
+        translated(locale, "Refresh devices"),
+        translated(
+            locale,
+            "Check again for plugged-in microphones, speakers, and cameras.",
+        ),
+        |ui, app| {
+            let palette = app.palette;
+            let label = crate::i18n::gettext(app.locale, "Refresh");
+            if theme::soft_button(ui, &palette, Some(Icon::Refresh), &label, false).clicked() {
+                app.actions.push(Action::RefreshCallDevices);
+            }
+        },
+    );
+
     let mut privacy = Section::new(translated(locale, "Privacy"));
     let receipts_note = if app.account_receipts_off {
         translated(locale, "Off for your account, so only groups get them.")
@@ -1135,6 +1226,7 @@ fn sections(app: &App) -> Vec<Section> {
         appearance,
         chats,
         notifications,
+        calls_section,
         privacy,
         system,
         account_section,
@@ -2547,6 +2639,43 @@ fn privacy_control(ui: &mut egui::Ui, app: &mut App, kind: PrivacyKind) {
             });
         });
     });
+}
+
+fn call_device_picker(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    salt: &str,
+    default_label: &str,
+    current: Option<&str>,
+    devices: &[(String, String)],
+    make_action: impl Fn(Option<String>) -> Action,
+) {
+    let palette = app.palette;
+    let selected_label = match current {
+        None => default_label.to_owned(),
+        Some(id) => devices
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| {
+                crate::i18n::gettext(app.locale, "Unavailable ({id})").replace("{id}", id)
+            }),
+    };
+    let response = egui::ComboBox::from_id_salt(salt)
+        .selected_text(selected_label)
+        .width(220.0_f32.min(ui.available_width()))
+        .truncate()
+        .show_ui(ui, |ui| {
+            if theme_option(ui, &palette, default_label, current.is_none()) {
+                app.actions.push(make_action(None));
+            }
+            for (id, label) in devices {
+                if theme_option(ui, &palette, label, current == Some(id.as_str())) {
+                    app.actions.push(make_action(Some(id.clone())));
+                }
+            }
+        });
+    theme::reveal_focus(&response.response);
 }
 
 /// Theme filenames can contain emoji, so paint them through the shared line renderer.

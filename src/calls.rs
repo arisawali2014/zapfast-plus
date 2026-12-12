@@ -567,14 +567,13 @@ struct RemoteStream {
 /// A device change starts a fresh thread rather than telling this one to switch: a running encoder
 /// carries state the new device's stream cannot inherit.
 struct CameraCapture {
-    timed: async_channel::Receiver<TimedVideoFrame>,
     /// Cleared when the camera is no longer wanted, and read by the capture loop between frames.
     running: Arc<AtomicBool>,
     /// Set when the engine needs a keyframe; the next frame is encoded as one.
     keyframe: Arc<AtomicBool>,
     /// Set by the capture thread as it leaves, so `stop` can wait for the device to be released
     /// before another camera opens it, without waiting forever on a driver that hangs.
-    finished: std::sync::mpsc::Receiver<()>,
+    finished: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// How long a camera is given to open and build its encoder before the video direction gives up.
@@ -593,11 +592,12 @@ impl CameraCapture {
     /// `rate` is what the call's rate control last decided; the thread reads it between frames.
     fn start(
         device: Option<String>,
+        frames: async_channel::Sender<TimedVideoFrame>,
         ticks: async_channel::Sender<VideoTick>,
         rate: Arc<RateShare>,
         diag: Arc<crate::call_diag::CallVideo>,
+        started: Instant,
     ) -> Result<Self> {
-        let (frames, timed) = async_channel::bounded::<TimedVideoFrame>(4);
         let running = Arc::new(AtomicBool::new(true));
         let keyframe = Arc::new(AtomicBool::new(false));
         let (ready, came_up) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -615,15 +615,14 @@ impl CameraCapture {
                     rate: &rate,
                     diag: &diag,
                 };
-                capture(device, frames, ticks, controls, ready);
+                capture(device, frames, ticks, controls, ready, started);
                 let _ = done.send(());
             })
             .context("camera thread could not be started")?;
         let capture = Self {
-            timed,
             running,
             keyframe,
-            finished,
+            finished: Some(finished),
         };
         match came_up.recv_timeout(CAMERA_STARTUP) {
             Ok(Ok(())) => Ok(capture),
@@ -634,10 +633,15 @@ impl CameraCapture {
 
     /// Ends the camera: the loop sees the cleared flag after the frame it is waiting for, and the
     /// device is released before this returns, unless the driver hangs past [`CAMERA_RELEASE`].
-    fn stop(&mut self) {
-        if self.running.swap(false, Ordering::Relaxed) {
-            let _ = self.finished.recv_timeout(CAMERA_RELEASE);
+    /// Returns the remaining `finished` receiver if the driver did not release in time.
+    fn stop(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
+        if self.running.swap(false, Ordering::Relaxed)
+            && let Some(finished) = self.finished.take()
+            && finished.recv_timeout(CAMERA_RELEASE).is_err()
+        {
+            return Some(finished);
         }
+        None
     }
 
     fn running(&self) -> bool {
@@ -696,7 +700,11 @@ impl VideoSink for RemoteVideoSink {
 pub struct VideoPipeline {
     ticks: async_channel::Sender<VideoTick>,
     remote_tx: async_channel::Sender<VideoFrame>,
+    timed_tx: async_channel::Sender<TimedVideoFrame>,
+    timed_rx: async_channel::Receiver<TimedVideoFrame>,
+    started: Instant,
     camera: Option<CameraCapture>,
+    pending_release: Option<std::sync::mpsc::Receiver<()>>,
     device: Option<String>,
     /// How much the camera sends, adapted to the peer's reports. It outlives a camera switch: the
     /// path has not changed because the camera did.
@@ -735,6 +743,8 @@ impl VideoPipeline {
         // Room for a picture from each of several group members between two drains.
         let (ticks, tick_rx) = async_channel::bounded::<VideoTick>(8);
         let (remote_tx, remote_rx) = async_channel::bounded::<VideoFrame>(8);
+        let (timed_tx, timed_rx) = async_channel::bounded::<TimedVideoFrame>(4);
+        let started = Instant::now();
         decode_remote(remote_rx, ticks.clone(), Arc::clone(&diag));
         let rate_share = Arc::new(RateShare::default());
         let rate = RateControl::new(Arc::clone(&rate_share));
@@ -743,9 +753,11 @@ impl VideoPipeline {
         // why when pressed.
         let camera = match CameraCapture::start(
             device.clone(),
+            timed_tx.clone(),
             ticks.clone(),
             Arc::clone(&rate_share),
             Arc::clone(&diag),
+            started,
         ) {
             Ok(camera) => Some(camera),
             Err(error) => {
@@ -757,7 +769,11 @@ impl VideoPipeline {
             Self {
                 ticks,
                 remote_tx,
+                timed_tx,
+                timed_rx,
+                started,
                 camera,
+                pending_release: None,
                 device,
                 rate,
                 rate_share,
@@ -819,16 +835,10 @@ impl VideoPipeline {
     fn source(&self) -> LocalVideoSource {
         let (empty_tx, empty) = async_channel::bounded::<Vec<u8>>(1);
         drop(empty_tx);
-        let timed = match &self.camera {
-            Some(camera) => camera.timed.clone(),
-            // No camera running: a closed timestamped channel, so the feed simply sees no frames.
-            None => {
-                let (unused, closed) = async_channel::bounded::<TimedVideoFrame>(1);
-                drop(unused);
-                closed
-            }
-        };
-        LocalVideoSource { timed, empty }
+        LocalVideoSource {
+            timed: self.timed_rx.clone(),
+            empty,
+        }
     }
 
     fn sink(&self) -> RemoteVideoSink {
@@ -840,7 +850,7 @@ impl VideoPipeline {
     /// Releases the camera. A resume builds a new source, so nothing here is kept.
     pub fn pause_camera(&mut self) {
         if let Some(mut camera) = self.camera.take() {
-            camera.stop();
+            self.pending_release = camera.stop();
         }
     }
 
@@ -848,15 +858,21 @@ impl VideoPipeline {
     /// Waits for the camera, so it runs on a blocking thread.
     pub async fn resume_camera(&mut self, device: Option<String>) -> Result<()> {
         let previous = self.camera.take();
+        let pending = self.pending_release.take();
         self.device = device.clone();
+        let timed_tx = self.timed_tx.clone();
         let ticks = self.ticks.clone();
         let rate = Arc::clone(&self.rate_share);
         let diag = Arc::clone(&self.diag);
+        let started = self.started;
         // The old camera is released first, on the same blocking thread, so the new one never
         // races it for the device.
         let camera = tokio::task::spawn_blocking(move || {
             drop(previous);
-            CameraCapture::start(device, ticks, rate, diag)
+            if let Some(done) = pending {
+                let _ = done.recv_timeout(CAMERA_RELEASE);
+            }
+            CameraCapture::start(device, timed_tx, ticks, rate, diag, started)
         })
         .await
         .map_err(|error| anyhow!("the camera thread failed: {error}"))??;
@@ -883,6 +899,7 @@ impl VideoPipeline {
         if let Some(mut camera) = self.camera.take() {
             camera.stop();
         }
+        self.timed_tx.close();
     }
 }
 
@@ -898,6 +915,7 @@ fn capture(
     ticks: async_channel::Sender<VideoTick>,
     controls: CaptureControls<'_>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
+    started: Instant,
 ) {
     // The camera's own shape decides the frame the encoder runs at, within the budget either way
     // round, so a portrait camera is encoded portrait.
@@ -916,14 +934,21 @@ fn capture(
         Err(error) => {
             log::error!("[CALL] camera encoder could not start: {error}");
             source.stop();
-            ticks.close();
             let _ = ready.send(Err(format!("the camera encoder could not start: {error}")));
             return;
         }
     };
     // The camera and the encoder are both up: only now is a video call worth signaling.
     let _ = ready.send(Ok(()));
-    capture_frames(&mut source, controls, &timed, &ticks, plan, encoder);
+    capture_frames(
+        &mut source,
+        controls,
+        &timed,
+        &ticks,
+        plan,
+        encoder,
+        started,
+    );
     source.stop();
 }
 
@@ -1107,9 +1132,10 @@ fn capture_frames(
     ticks: &async_channel::Sender<VideoTick>,
     mut plan: SendPlan,
     mut encoder: CameraEncoder,
+    started: Instant,
 ) {
     let mut bytes = vec![0u8; plan.frame_len()];
-    let mut clock = FrameClock::new(Instant::now(), plan.sent_fps());
+    let mut clock = FrameClock::new(started, plan.sent_fps());
     let mut cadence = Cadence::new(plan.camera_fps);
     // Camera frames since the last one sent; the next is sent when this reaches zero.
     let mut countdown = 0u32;
@@ -2013,11 +2039,15 @@ impl Call {
         generation: u64,
         token: String,
         video: bool,
+        microphone: Option<String>,
+        speaker: Option<String>,
         camera: Option<String>,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, String>>,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2034,8 +2064,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2083,8 +2113,8 @@ impl Call {
                 rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
                 lost_devices: Vec::new(),
                 group: Some(GroupRoster {
@@ -2109,6 +2139,8 @@ impl Call {
         generation: u64,
         chat: String,
         video: bool,
+        microphone: Option<String>,
+        speaker: Option<String>,
         camera: Option<String>,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, GroupRefusal>>,
@@ -2116,7 +2148,9 @@ impl Call {
         let group: Jid = chat
             .parse()
             .map_err(|error| anyhow!("not a WhatsApp JID: {error}"))?;
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2131,8 +2165,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2197,8 +2231,8 @@ impl Call {
                 rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
                 lost_devices: Vec::new(),
                 group: Some(GroupRoster {
@@ -2425,6 +2459,15 @@ impl Call {
     /// The id that tells one call from the next, for a caller that keeps the last snapshot.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Seeds initial preferred devices on a call that has not opened media yet (such as an incoming
+    /// call while ringing).
+    pub fn set_initial_devices(&mut self, resolved: ResolvedDevices) {
+        self.microphone = resolved.microphone;
+        self.speaker_device = resolved.speaker;
+        self.camera = resolved.camera;
+        self.lost_devices = resolved.lost_devices;
     }
 
     /// Says which picked devices are not the ones in use, for the call screen to word.
@@ -3498,17 +3541,21 @@ impl Call {
         // Said before the switch is attempted, because the stream is going either way: the old
         // camera is already released by the time a new one is opened, so the graph relinks whether
         // or not the new node turns out to be usable.
-        if self
+        let should_run = self
             .video_pipe
             .as_ref()
-            .is_some_and(VideoPipeline::camera_running)
-        {
+            .is_some_and(|pipe| pipe.camera_running() || self.camera_wanted);
+        if should_run {
             self.media_stream_changed();
         }
-        if let Some(pipe) = self.video_pipe.as_mut()
-            && pipe.camera_running()
-        {
-            pipe.resume_camera(device).await?;
+        if should_run && let Some(pipe) = self.video_pipe.as_mut() {
+            match pipe.resume_camera(device).await {
+                Ok(()) => self.camera_wanted = true,
+                Err(error) => {
+                    self.camera_wanted = false;
+                    return Err(error);
+                }
+            }
         }
         log::info!("[CALL] camera device {:?}", self.camera);
         Ok(self.update())
@@ -3722,19 +3769,22 @@ mod tests {
     fn pipeline_with_a_running_camera() -> VideoPipeline {
         let (ticks, _ticks_rx) = async_channel::bounded::<VideoTick>(2);
         let (remote_tx, _remote_rx) = async_channel::bounded::<VideoFrame>(8);
-        let (_frames, timed) = async_channel::bounded::<TimedVideoFrame>(4);
+        let (timed_tx, timed_rx) = async_channel::bounded::<TimedVideoFrame>(4);
         // No thread behind it: its end of the channel is already dropped.
         let (_done, finished) = std::sync::mpsc::channel();
         let rate_share = Arc::new(RateShare::default());
         VideoPipeline {
             ticks,
             remote_tx,
+            timed_tx,
+            timed_rx,
+            started: Instant::now(),
             camera: Some(CameraCapture {
-                timed,
                 running: Arc::new(AtomicBool::new(true)),
                 keyframe: Arc::new(AtomicBool::new(false)),
-                finished,
+                finished: Some(finished),
             }),
+            pending_release: None,
             device: None,
             rate: RateControl::new(Arc::clone(&rate_share)),
             rate_share,
@@ -5508,6 +5558,54 @@ mod tests {
         assert_eq!(update.phase, CallPhase::Failed);
         assert_eq!(update.outcome, Some(CallOutcome::ConnectionLost));
         assert!(call.started.is_none(), "the call never came up");
+    }
+
+    #[tokio::test]
+    async fn video_pipeline_keeps_timed_channel_open_across_camera_pause_and_failure() {
+        let mut call = dialing();
+        call.video = true;
+        call.camera_wanted = true;
+        call.video_pipe = Some(pipeline_with_a_running_camera());
+
+        let timed = call
+            .video_pipe
+            .as_ref()
+            .unwrap()
+            .source()
+            .timed_frames()
+            .unwrap();
+        assert!(!timed.is_closed());
+
+        call.video_pipe.as_mut().unwrap().pause_camera();
+        let after_pause = call
+            .video_pipe
+            .as_ref()
+            .unwrap()
+            .source()
+            .timed_frames()
+            .unwrap();
+        assert!(
+            !after_pause.is_closed(),
+            "pausing the camera keeps the engine's frame channel open"
+        );
+        assert!(
+            !timed.is_closed(),
+            "existing VideoSource receiver stays open across camera release"
+        );
+
+        let result = call
+            .set_camera_device(Some("missing-camera".to_owned()))
+            .await;
+        if result.is_err() {
+            assert!(!call.camera_wanted);
+        }
+        assert!(
+            !timed.is_closed(),
+            "a failed switch leaves the VideoPipeline channel open until shutdown"
+        );
+
+        call.video_pipe.as_mut().unwrap().shutdown();
+        assert!(timed.is_closed(), "shutdown closes the frame channel");
     }
 }
 

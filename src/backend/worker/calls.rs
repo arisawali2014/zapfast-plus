@@ -134,6 +134,27 @@ impl Worker {
         self.emit(Event::CallDevices(Box::new(devices)));
     }
 
+    /// Resolves the user's preferred devices against the machine's current list.
+    fn resolve_preferred_devices(
+        &self,
+        devices: &calls::DeviceList,
+        video: bool,
+    ) -> calls::ResolvedDevices {
+        let mut resolved = calls::resolve_devices(
+            devices,
+            self.call_preferred_microphone.clone(),
+            self.call_preferred_speaker.clone(),
+            video.then(|| self.call_preferred_camera.clone()).flatten(),
+        );
+        if !video {
+            resolved
+                .lost_devices
+                .retain(|lost| lost.kind != calls::DeviceKind::Camera);
+            resolved.camera = None;
+        }
+        resolved
+    }
+
     /// Re-sends the current call after privacy recovery, since call updates are withheld while the
     /// lock state is unknown.
     ///
@@ -267,25 +288,25 @@ impl Worker {
             self.emit_call(placing.not_placed());
             return;
         };
-        // A call opens on the system's default devices; the call screen's pickers move it to
-        // others while it runs.
+        // A call opens on the user's preferred devices (or system defaults); the call screen's
+        // pickers move it to others while it runs.
         let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
+        let resolved = self.resolve_preferred_devices(&devices, video);
+        let lost_devices = resolved.lost_devices;
         let placed = Call::place(
             &client,
             generation,
             chat.to_string(),
             video,
-            None,
-            None,
-            camera,
+            resolved.microphone,
+            resolved.speaker,
+            resolved.camera,
             &cancel,
         )
         .await;
         match placed {
-            Ok((call, frames)) => {
+            Ok((mut call, frames)) => {
+                call.set_lost_devices(lost_devices);
                 let mut runtime = CallRuntime::new(call, frames);
                 runtime.watch();
                 let update = runtime.call.update();
@@ -341,22 +362,24 @@ impl Worker {
             return;
         };
         let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
+        let resolved = self.resolve_preferred_devices(&devices, video);
+        let lost_devices = resolved.lost_devices;
         let (done, answers) = async_channel::bounded(1);
         let placed = Call::place_group(
             &client,
             generation,
             chat.to_string(),
             video,
-            camera,
+            resolved.microphone,
+            resolved.speaker,
+            resolved.camera,
             &cancel,
             done,
         )
         .await;
         match placed {
-            Ok((call, frames)) => {
+            Ok((mut call, frames)) => {
+                call.set_lost_devices(lost_devices);
                 let (tx, events) = async_channel::bounded(1);
                 // The call service's answer, as the runtime's first event.
                 tokio::spawn(async move {
@@ -424,14 +447,24 @@ impl Worker {
             return;
         };
         let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
+        let resolved = self.resolve_preferred_devices(&devices, video);
+        let lost_devices = resolved.lost_devices;
         let (done, answers) = async_channel::bounded(1);
-        let joined =
-            Call::join_link(&client, generation, token, video, camera, &cancel, done).await;
+        let joined = Call::join_link(
+            &client,
+            generation,
+            token,
+            video,
+            resolved.microphone,
+            resolved.speaker,
+            resolved.camera,
+            &cancel,
+            done,
+        )
+        .await;
         match joined {
-            Ok((call, frames)) => {
+            Ok((mut call, frames)) => {
+                call.set_lost_devices(lost_devices);
                 let (tx, events) = async_channel::bounded(1);
                 // The join's answer, as the runtime's first event.
                 tokio::spawn(async move {
@@ -563,8 +596,13 @@ impl Worker {
             Some(runtime) => {
                 if on && !runtime.call.is_video() {
                     // A voice call: ask the peer for video, or answer the peer who asked, and start
-                    // draining the frames it brings, from the first camera the machine reports.
-                    let camera = calls::default_camera(&self.call_devices, None);
+                    // draining the frames it brings, from the preferred camera (or first camera).
+                    let preferred = runtime
+                        .call
+                        .selections()
+                        .2
+                        .or_else(|| self.call_preferred_camera.clone());
+                    let camera = calls::default_camera(&self.call_devices, preferred);
                     match runtime.call.upgrade_to_video(camera).await {
                         Ok(frames) => {
                             if frames.is_some() {
@@ -621,6 +659,10 @@ impl Worker {
             Some(Ok(update)) => self.emit_call(update),
             Some(Err(error)) => {
                 log::error!("[CALL] the camera could not be switched: {error}");
+                if let Some(runtime) = self.call.as_ref() {
+                    let update = runtime.call.update();
+                    self.emit_call(update);
+                }
                 self.emit(Event::Error(error.to_string()));
             }
             None => {}
@@ -881,10 +923,12 @@ impl Worker {
             return;
         }
         let video = calls::offer_is_video(action);
-        let call = Call::ringing(chat, Box::new(incoming.clone()), video);
+        let devices = self.emit_call_devices().await;
+        let resolved = self.resolve_preferred_devices(&devices, video);
+        let mut call = Call::ringing(chat, Box::new(incoming.clone()), video);
+        call.set_initial_devices(resolved);
         let update = call.update();
         self.call = Some(CallRuntime::new(call, None));
-        self.emit_call_devices().await;
         self.emit_call(update);
     }
 

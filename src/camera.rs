@@ -9,6 +9,9 @@
 //! both read. A camera is opened, read and dropped on one thread: the
 //! platforms' capture objects are not all `Send`.
 
+#[cfg(target_os = "windows")]
+mod dshow;
+
 /// A pixel layout this module converts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pixel {
@@ -178,6 +181,14 @@ pub fn choose_mode(modes: &[Mode], budget: (usize, usize), fps: u32) -> Option<M
         .iter()
         .filter(|mode| mode.fps >= fps.min(15) && mode.width >= 2 && mode.height >= 2)
         .collect();
+    let usable: Vec<&Mode> = if usable.is_empty() {
+        modes
+            .iter()
+            .filter(|mode| mode.width >= 2 && mode.height >= 2)
+            .collect()
+    } else {
+        usable
+    };
     let fitting: Vec<&Mode> = usable.iter().copied().filter(|mode| fits(mode)).collect();
     let pool = if fitting.is_empty() { usable } else { fitting };
     pool.into_iter()
@@ -694,7 +705,7 @@ mod backend {
     }
 
     pub fn list() -> Vec<(String, String)> {
-        match nokhwa::query(ApiBackend::Auto) {
+        let mut out = match nokhwa::query(ApiBackend::Auto) {
             Ok(found) => found
                 .into_iter()
                 .map(|info| (info.index().to_string(), info.human_name()))
@@ -703,7 +714,12 @@ mod backend {
                 log::warn!("[CALL] the cameras could not be listed: {error}");
                 Vec::new()
             }
+        };
+        #[cfg(target_os = "windows")]
+        {
+            out.extend(super::dshow::list());
         }
+        out
     }
 
     /// Asks macOS for the camera, once, and waits for the answer.
@@ -731,14 +747,43 @@ mod backend {
         Ok(())
     }
 
-    pub struct Camera {
-        camera: nokhwa::Camera,
-        mode: Mode,
+    pub enum Camera {
+        Nokhwa {
+            camera: nokhwa::Camera,
+            mode: Mode,
+        },
+        #[cfg(target_os = "windows")]
+        DirectShow(super::dshow::Camera),
     }
 
     impl Camera {
         pub fn open(id: &str, budget: (usize, usize), fps: u32) -> Result<Self, String> {
             authorize()?;
+            #[cfg(target_os = "windows")]
+            if let Some(name) = super::dshow::is_dshow_id(id) {
+                return super::dshow::Camera::open(name, budget, fps).map(Self::DirectShow);
+            }
+            let mut last_error = String::new();
+            for attempt in 0..5 {
+                match Self::open_once(id, budget, fps) {
+                    Ok(camera) => return Ok(camera),
+                    Err(error) => {
+                        let transient = error.contains("0x800703E3")
+                            || error.contains("aborted")
+                            || error.contains("in use")
+                            || error.contains("busy");
+                        last_error = error;
+                        if !transient || attempt == 4 {
+                            return Err(last_error);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }
+            Err(last_error)
+        }
+
+        fn open_once(id: &str, budget: (usize, usize), fps: u32) -> Result<Self, String> {
             // The id is what `list` wrote: a number for an index, else the
             // platform's own identifier.
             let index = match id.parse::<u32>() {
@@ -783,11 +828,15 @@ mod backend {
                 fps: format.frame_rate(),
                 pixel: pixel(format.format()),
             };
-            Ok(Self { camera, mode })
+            Ok(Self::Nokhwa { camera, mode })
         }
 
         pub fn mode(&self) -> Mode {
-            self.mode
+            match self {
+                Self::Nokhwa { mode, .. } => *mode,
+                #[cfg(target_os = "windows")]
+                Self::DirectShow(camera) => camera.mode(),
+            }
         }
 
         /// Waits for a frame and hands it to `convert`.
@@ -795,20 +844,32 @@ mod backend {
             &mut self,
             convert: impl FnOnce(Pixel, &[u8], usize, usize, usize) -> R,
         ) -> Result<R, String> {
-            let frame = self.camera.frame().map_err(|error| error.to_string())?;
-            let resolution = frame.resolution();
-            Ok(convert(
-                pixel(frame.source_frame_format()),
-                frame.buffer(),
-                resolution.width() as usize,
-                resolution.height() as usize,
-                resolution.width() as usize,
-            ))
+            match self {
+                Self::Nokhwa { camera, .. } => {
+                    let frame = camera.frame().map_err(|error| error.to_string())?;
+                    let resolution = frame.resolution();
+                    Ok(convert(
+                        pixel(frame.source_frame_format()),
+                        frame.buffer(),
+                        resolution.width() as usize,
+                        resolution.height() as usize,
+                        resolution.width() as usize,
+                    ))
+                }
+                #[cfg(target_os = "windows")]
+                Self::DirectShow(camera) => camera.read(convert),
+            }
         }
 
         pub fn stop(&mut self) {
-            if let Err(error) = self.camera.stop_stream() {
-                log::debug!("[CALL] the camera stream did not stop cleanly: {error}");
+            match self {
+                Self::Nokhwa { camera, .. } => {
+                    if let Err(error) = camera.stop_stream() {
+                        log::debug!("[CALL] the camera stream did not stop cleanly: {error}");
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                Self::DirectShow(camera) => camera.stop(),
             }
         }
     }

@@ -3101,6 +3101,8 @@ pub enum Action {
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
+    /// Re-enumerates available microphones, speakers, and cameras.
+    RefreshCallDevices,
     /// Steps away from the full call screen without ending the call.
     LeaveCallSurface,
     /// Opens the full call screen again.
