@@ -127,6 +127,15 @@ impl Worker {
         devices
     }
 
+    /// Captures thumbnail snapshots of open displays and windows on a blocking thread and emits them.
+    pub(super) async fn emit_call_screens(&mut self) {
+        let screens = tokio::task::spawn_blocking(calls::screens_with_previews)
+            .await
+            .unwrap_or_default();
+        self.call_devices.screens = screens.clone();
+        self.emit(Event::CallScreens(screens));
+    }
+
     /// Stores and publishes a device list, so the pickers and the fallback naming share one
     /// snapshot of the machine.
     pub(super) fn publish_call_devices(&mut self, devices: calls::DeviceList) {
@@ -659,6 +668,64 @@ impl Worker {
             Some(Ok(update)) => self.emit_call(update),
             Some(Err(error)) => {
                 log::error!("[CALL] the camera could not be switched: {error}");
+                if let Some(runtime) = self.call.as_ref() {
+                    let update = runtime.call.update();
+                    self.emit_call(update);
+                }
+                self.emit(Event::Error(error.to_string()));
+            }
+            None => {}
+        }
+    }
+
+    pub(super) async fn set_call_screen_share(&mut self, target: Option<String>) {
+        let client = self.client.clone();
+        let on = target.is_some();
+        let outcome = match self.call.as_mut() {
+            Some(runtime) => match runtime
+                .call
+                .set_screen_share(client.as_ref(), on, target)
+                .await
+            {
+                Ok((update, frames)) => {
+                    if let Some(frames) = frames {
+                        runtime.frames = Some(frames);
+                    }
+                    Some(Ok(update))
+                }
+                Err(error) => Some(Err(error)),
+            },
+            None => None,
+        };
+        match outcome {
+            Some(Ok(update)) => self.emit_call(update),
+            Some(Err(error)) => {
+                log::error!("[CALL] screen sharing could not be toggled: {error}");
+                if let Some(runtime) = self.call.as_ref() {
+                    let update = runtime.call.update();
+                    self.emit_call(update);
+                }
+                self.emit(Event::Error(error.to_string()));
+            }
+            None => {}
+        }
+    }
+
+    pub(super) async fn set_call_screen(&mut self, screen: Option<String>) {
+        let screen = screen.or_else(|| {
+            self.call_devices
+                .screens
+                .first()
+                .map(|display| display.id.clone())
+        });
+        let outcome = match self.call.as_mut() {
+            Some(runtime) => Some(runtime.call.set_screen_device(screen).await),
+            None => None,
+        };
+        match outcome {
+            Some(Ok(update)) => self.emit_call(update),
+            Some(Err(error)) => {
+                log::error!("[CALL] display could not be switched: {error}");
                 if let Some(runtime) = self.call.as_ref() {
                     let update = runtime.call.update();
                     self.emit_call(update);

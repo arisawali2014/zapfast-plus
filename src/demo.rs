@@ -2672,6 +2672,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         id: "0".into(),
                         label: "Integrated Camera".into(),
                     }],
+                    screens: Vec::new(),
                 };
                 app.call_devices_open = true;
                 if let Some(call) = app.call.as_mut() {
@@ -4416,6 +4417,7 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
             .then(|| std::time::Instant::now() - std::time::Duration::from_secs(221)),
         muted: false,
         camera_on: video,
+        screen_sharing: false,
         remote_video: video && !incoming,
         video_requested: false,
         outcome: None,
@@ -4424,6 +4426,7 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
         microphone: None,
         speaker: None,
         camera: None,
+        screen: None,
         group: None,
     });
     app.call_account = Some(app.account().id.clone());

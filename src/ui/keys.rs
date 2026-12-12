@@ -1312,6 +1312,7 @@ mod tests {
             started: Some(std::time::Instant::now()),
             muted: false,
             camera_on: false,
+            screen_sharing: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -1320,6 +1321,7 @@ mod tests {
             microphone: None,
             speaker: None,
             camera: None,
+            screen: None,
             group: None,
         });
         assert_eq!(press_in_list(&mut app, &ctx, &chat, Key::R), []);
@@ -1494,6 +1496,7 @@ mod tests {
             started: Some(std::time::Instant::now()),
             muted: false,
             camera_on: false,
+            screen_sharing: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -1502,6 +1505,7 @@ mod tests {
             microphone: None,
             speaker: None,
             camera: None,
+            screen: None,
             group: None,
         });
         let (actions, spoken) = in_list_with(
@@ -1660,6 +1664,7 @@ mod tests {
             started: Some(std::time::Instant::now()),
             muted: false,
             camera_on: false,
+            screen_sharing: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -1668,6 +1673,7 @@ mod tests {
             microphone: None,
             speaker: None,
             camera: None,
+            screen: None,
             group: None,
         });
         app.call_fullscreen = true;
@@ -2587,6 +2593,7 @@ mod tests {
             started: Some(std::time::Instant::now()),
             muted: false,
             camera_on: false,
+            screen_sharing: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -2595,6 +2602,7 @@ mod tests {
             microphone: None,
             speaker: None,
             camera: None,
+            screen: None,
             group: None,
         });
         press(&mut app, &ctx, Key::Num2, modifiers);

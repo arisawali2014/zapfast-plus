@@ -575,14 +575,20 @@ pub enum Command {
     SetCallMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
+    /// Starts sharing a chosen display/window (`Some(id)`), or stops screen sharing (`None`).
+    SetCallScreenShare(Option<String>),
     /// Rebinds the current call's microphone; `None` is the system default.
     SetCallMicrophone(Option<String>),
     /// Rebinds the current call's speaker; `None` is the system default.
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
+    /// Selects or switches the display shared during the current call.
+    SetCallScreen(Option<String>),
     /// Lists the microphones, speakers and cameras the call screen offers.
     RefreshCallDevices,
+    /// Captures thumbnail previews of displays and windows for the share-screen picker.
+    RefreshCallScreens,
     /// Syncs the user's preferred call devices to this worker for future calls.
     SetCallDevicePreferences {
         microphone: Option<String>,
@@ -1843,6 +1849,8 @@ pub enum Event {
     PhoneOnlyCall(Box<crate::calls::CallUpdate>),
     /// The devices the call screen can offer.
     CallDevices(Box<crate::calls::DeviceList>),
+    /// Displays and windows with thumbnail previews for the share-screen picker.
+    CallScreens(Vec<crate::calls::ScreenDevice>),
     /// The account's call entries, newest first, for the Calls page.
     CallLog(Vec<Message>),
     /// One video frame for the call screen: our own preview, the peer's picture, or both.

@@ -96,6 +96,7 @@ pub fn prepare(app: &mut App) {
             id: "0".into(),
             label: "Integrated Camera".into(),
         }],
+        screens: Vec::new(),
     };
     // The tour makes no sound.
     app.video.silence();

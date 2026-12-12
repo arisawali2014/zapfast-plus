@@ -879,6 +879,8 @@ pub struct App {
     pub call_devices: crate::calls::DeviceList,
     /// Whether the call screen shows its device pickers.
     pub call_devices_open: bool,
+    /// Whether the call screen shows its screen/window share picker.
+    pub call_screen_picker_open: bool,
     /// Whether the full call screen is put aside so a chat can be read while
     /// the call runs. The call itself is untouched; a bar offers the way back.
     pub call_surface_hidden: bool,
@@ -926,6 +928,8 @@ pub struct App {
     /// texture each is drawn through.
     pub call_member_frames: HashMap<String, std::sync::Arc<egui::ColorImage>>,
     pub call_member_textures: HashMap<String, CallTexture>,
+    /// Thumbnail textures for displays and windows shown in the screen-share picker.
+    pub(crate) call_screen_textures: HashMap<String, egui::TextureHandle>,
     /// Whether ZapFast starts at login, when this installation supports it.
     pub start_with_system: Option<bool>,
     /// The read or change of the login item running on its thread.
@@ -1849,6 +1853,7 @@ impl App {
             call_surface_until: None,
             call_devices: crate::calls::DeviceList::default(),
             call_devices_open: false,
+            call_screen_picker_open: false,
             call_surface_hidden: false,
             call_fullscreen: false,
             call_popped_out: false,
@@ -1867,6 +1872,7 @@ impl App {
             call_remote_texture: None,
             call_member_frames: HashMap::new(),
             call_member_textures: HashMap::new(),
+            call_screen_textures: HashMap::new(),
             start_with_system: None,
             login_item: Default::default(),
             waker,
@@ -4010,7 +4016,27 @@ impl App {
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
             Event::Call(update) => self.handle_call_update(*update),
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
-            Event::CallDevices(devices) => self.call_devices = *devices,
+            Event::CallDevices(devices) => {
+                let mut devices = *devices;
+                if self.call_screen_picker_open {
+                    for screen in &mut devices.screens {
+                        if let Some(prev) = self
+                            .call_devices
+                            .screens
+                            .iter()
+                            .find(|existing| existing.id == screen.id)
+                        {
+                            screen.preview.clone_from(&prev.preview);
+                        }
+                    }
+                }
+                self.call_devices = devices;
+            }
+            Event::CallScreens(screens) => {
+                self.call_devices.screens = screens;
+                self.call_screen_textures.clear();
+                self.waker.wake();
+            }
             Event::CallVideo {
                 local,
                 remote,
@@ -8543,10 +8569,13 @@ impl App {
             | Action::StartVideoCall(_)
             | Action::SetCallMuted(_)
             | Action::SetCallCamera(_)
+            | Action::SetCallScreenShare(_)
             | Action::SetCallMicrophone(_)
             | Action::SetCallSpeaker(_)
             | Action::SetCallCameraDevice(_)
+            | Action::SetCallScreen(_)
             | Action::RefreshCallDevices
+            | Action::RefreshCallScreens
             | Action::LeaveCallSurface
             | Action::ReturnToCall
             | Action::ToggleCallFullscreen

@@ -378,6 +378,16 @@ fn live(
             controls_row.top() - 16.0,
             remote.is_some(),
         );
+    } else if app.call_screen_picker_open && call.phase.is_live() {
+        screen_picker_panel(
+            ui,
+            app,
+            call,
+            palette,
+            area,
+            controls_row.top() - 16.0,
+            remote.is_some(),
+        );
     }
 }
 
@@ -499,7 +509,7 @@ fn own_preview(
     popout: bool,
 ) {
     if call.video
-        && call.camera_on
+        && (call.camera_on || call.screen_sharing)
         && let Some(image) = app.call_local_frame.clone()
     {
         let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
@@ -516,11 +526,14 @@ fn own_preview(
                     "zapfast-call-local",
                     &image,
                 );
+                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                let uv = if call.screen_sharing {
+                    uv
+                } else {
+                    mirror_uv_x(uv)
+                };
                 egui::Image::new((texture, size))
-                    .uv(mirror_uv_x(Rect::from_min_max(
-                        egui::pos2(0.0, 0.0),
-                        egui::pos2(1.0, 1.0),
-                    )))
+                    .uv(uv)
                     .corner_radius(CornerRadius::same(12))
                     .paint_at(preview_ui, at);
                 preview_ui.painter().rect_stroke(
@@ -722,7 +735,7 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
+    let buttons = if camera { 5.0 } else { 3.0 };
     {
         ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
@@ -776,6 +789,45 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
             app.actions.push(Action::SetCallCamera(!call.camera_on));
         }
 
+        // Screen share: opens the monitor & window picker (or stops/switches sharing).
+        let picker_open = app.call_screen_picker_open;
+        let (screen_tip, screen_fill, screen_tint) = if call.screen_sharing {
+            (
+                gettext(locale, "Screen sharing"),
+                palette.accent,
+                palette.on_accent,
+            )
+        } else if picker_open {
+            (
+                gettext(locale, "Share screen"),
+                palette.text,
+                palette.window,
+            )
+        } else {
+            (
+                gettext(locale, "Share screen"),
+                palette.surface_active,
+                palette.text,
+            )
+        };
+        if camera
+            && control(
+                ui,
+                Icon::Monitor,
+                screen_fill,
+                screen_tint,
+                &screen_tip,
+                call.phase.is_connected(),
+            )
+            .clicked()
+        {
+            app.call_screen_picker_open = !picker_open;
+            if !picker_open {
+                app.call_devices_open = false;
+                app.actions.push(Action::RefreshCallScreens);
+            }
+        }
+
         let open = app.call_devices_open;
         let tip = gettext(locale, "Devices");
         let (fill, tint) = if open {
@@ -786,6 +838,7 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         if control(ui, Icon::Volume2, fill, tint, &tip, live).clicked() {
             app.call_devices_open = !open;
             if !open {
+                app.call_screen_picker_open = false;
                 app.actions.push(Action::RefreshCallDevices);
             }
         }
@@ -1005,6 +1058,321 @@ fn devices_panel(
     response.inner
 }
 
+/// Popover letting the user pick which full monitor or application window to share
+/// from visual thumbnail previews (or stop an active screen share).
+fn screen_picker_panel(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    area: Rect,
+    bottom_y: f32,
+    over_video: bool,
+) -> Rect {
+    let locale = app.locale;
+    let displays: Vec<crate::calls::ScreenDevice> = app
+        .call_devices
+        .screens
+        .iter()
+        .filter(|target| !target.is_window)
+        .cloned()
+        .collect();
+    let windows: Vec<crate::calls::ScreenDevice> = app
+        .call_devices
+        .screens
+        .iter()
+        .filter(|target| target.is_window)
+        .cloned()
+        .collect();
+
+    let (fill, stroke, title_color, label_color) = if over_video {
+        (
+            VIDEO_SCRIM,
+            egui::Stroke::new(1.0, Color32::from_white_alpha(40)),
+            Color32::WHITE,
+            Color32::from_white_alpha(220),
+        )
+    } else {
+        (
+            palette.surface,
+            egui::Stroke::new(1.0, palette.outline),
+            palette.text,
+            palette.secondary,
+        )
+    };
+
+    let cols = if area.width() >= 580.0 {
+        3
+    } else if area.width() >= 380.0 {
+        2
+    } else {
+        1
+    };
+    let gap = 10.0;
+    let tile_w = if cols == 1 {
+        (area.width() - CARD_PAD - 16.0).clamp(180.0, 280.0)
+    } else {
+        164.0
+    };
+    let tile_h = (tile_w * 9.0 / 16.0).round();
+    let inner_width = cols as f32 * tile_w + (cols - 1) as f32 * gap + 12.0;
+    let card_width = (inner_width + CARD_PAD).min(area.width());
+    let inner_width = (card_width - CARD_PAD).max(160.0);
+    let card_left = (area.center().x - card_width / 2.0).max(area.left());
+    let rows = displays.len().div_ceil(cols) + windows.len().div_ceil(cols);
+    let height_id = ui
+        .id()
+        .with(("call-screen-picker-height", cols, rows, call.screen_sharing));
+    let fallback_height = (rows as f32 * (tile_h + 32.0) + 90.0).clamp(140.0, 440.0);
+    let card_height = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(height_id))
+        .unwrap_or(fallback_height);
+    let card_top = (bottom_y - card_height).max(area.top());
+    let region = Rect::from_min_max(
+        egui::pos2(card_left, card_top),
+        egui::pos2(
+            (card_left + card_width).min(area.right()),
+            bottom_y.max(card_top + 60.0),
+        ),
+    );
+
+    let mut actions = Vec::new();
+    let mut close_picker = false;
+    let textures = &mut app.call_screen_textures;
+    let response = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(region)
+            .layout(Layout::top_down(Align::LEFT)),
+        |ui| {
+            Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(inner_width);
+                        ui.set_max_width(inner_width);
+                        ui.horizontal(|ui| {
+                            theme::text(
+                                ui,
+                                gettext(locale, "Share screen"),
+                                theme::semibold(12.5),
+                                title_color,
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let refresh_tip = gettext(locale, "Refresh").into_owned();
+                                if theme::icon_button(
+                                    ui,
+                                    Icon::Refresh,
+                                    14.0,
+                                    label_color,
+                                    title_color,
+                                    &refresh_tip,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(Action::RefreshCallScreens);
+                                }
+                                if call.screen_sharing {
+                                    let stop = egui::Button::new(
+                                        egui::RichText::new(gettext(locale, "Stop sharing"))
+                                            .font(theme::semibold(11.5))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(palette.danger)
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add(stop)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.push(Action::SetCallScreenShare(None));
+                                        close_picker = true;
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("call-screen-picker-scroll")
+                            .max_height((bottom_y - area.top() - 72.0).clamp(160.0, 380.0))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_width);
+                                if !displays.is_empty() {
+                                    theme::text(
+                                        ui,
+                                        gettext(locale, "Screens"),
+                                        theme::semibold(11.5),
+                                        label_color,
+                                    );
+                                    ui.add_space(4.0);
+                                    draw_target_grid(
+                                        ui,
+                                        &displays,
+                                        textures,
+                                        call,
+                                        palette,
+                                        title_color,
+                                        label_color,
+                                        cols,
+                                        tile_w,
+                                        tile_h,
+                                        gap,
+                                        &mut actions,
+                                        &mut close_picker,
+                                    );
+                                }
+                                if !windows.is_empty() {
+                                    if !displays.is_empty() {
+                                        ui.add_space(10.0);
+                                    }
+                                    theme::text(
+                                        ui,
+                                        gettext(locale, "Windows"),
+                                        theme::semibold(11.5),
+                                        label_color,
+                                    );
+                                    ui.add_space(4.0);
+                                    draw_target_grid(
+                                        ui,
+                                        &windows,
+                                        textures,
+                                        call,
+                                        palette,
+                                        title_color,
+                                        label_color,
+                                        cols,
+                                        tile_w,
+                                        tile_h,
+                                        gap,
+                                        &mut actions,
+                                        &mut close_picker,
+                                    );
+                                }
+                                if displays.is_empty() && windows.is_empty() {
+                                    theme::text(
+                                        ui,
+                                        gettext(locale, "No screens or windows available"),
+                                        theme::medium(12.0),
+                                        label_color,
+                                    );
+                                }
+                            });
+                    });
+                })
+                .response
+                .rect
+        },
+    );
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(height_id, response.inner.height()));
+    if close_picker {
+        app.call_screen_picker_open = false;
+    }
+    app.actions.extend(actions);
+    response.inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_target_grid(
+    ui: &mut egui::Ui,
+    targets: &[crate::calls::ScreenDevice],
+    textures: &mut std::collections::HashMap<String, egui::TextureHandle>,
+    call: &CallUpdate,
+    palette: &Palette,
+    title_color: Color32,
+    label_color: Color32,
+    cols: usize,
+    tile_w: f32,
+    tile_h: f32,
+    gap: f32,
+    actions: &mut Vec<Action>,
+    close_picker: &mut bool,
+) {
+    let thumb_bg = Color32::from_rgb(18, 20, 24);
+    for (row_idx, chunk) in targets.chunks(cols).enumerate() {
+        if row_idx > 0 {
+            ui.add_space(8.0);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for target in chunk {
+                let active =
+                    call.screen_sharing && call.screen.as_deref() == Some(target.id.as_str());
+                let card_size = vec2(tile_w, tile_h + 24.0);
+                let (rect, resp) = ui.allocate_exact_size(card_size, egui::Sense::click());
+                let hovered = resp.hovered();
+                let preview_rect = Rect::from_min_size(rect.min, vec2(tile_w, tile_h));
+                let radius = CornerRadius::same(8);
+
+                ui.painter().rect_filled(preview_rect, radius, thumb_bg);
+                if let Some(preview) = &target.preview {
+                    let texture_id = textures
+                        .entry(target.id.clone())
+                        .or_insert_with(|| {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [preview.width, preview.height],
+                                &preview.rgba,
+                            );
+                            ui.ctx().load_texture(
+                                format!("zapfast-screen-thumb-{}", target.id),
+                                img,
+                                TextureOptions::LINEAR,
+                            )
+                        })
+                        .id();
+                    let fitted = fit_inside(
+                        preview_rect.shrink(2.0),
+                        vec2(preview.width as f32, preview.height as f32),
+                    );
+                    egui::Image::new((texture_id, fitted.size()))
+                        .corner_radius(CornerRadius::same(6))
+                        .paint_at(ui, fitted);
+                } else {
+                    theme::paint_icon(ui, Icon::Monitor, preview_rect, 26.0, label_color);
+                }
+
+                let border = if active {
+                    egui::Stroke::new(2.0, palette.accent)
+                } else if hovered {
+                    egui::Stroke::new(1.5, title_color)
+                } else {
+                    egui::Stroke::new(1.0, Color32::from_white_alpha(36))
+                };
+                ui.painter()
+                    .rect_stroke(preview_rect, radius, border, egui::StrokeKind::Inside);
+
+                let label_rect = Rect::from_min_max(
+                    egui::pos2(rect.left() + 2.0, preview_rect.bottom() + 4.0),
+                    rect.max,
+                );
+                let galley = ui.painter().layout(
+                    target.label.clone(),
+                    theme::medium(11.5),
+                    if active { palette.accent } else { title_color },
+                    tile_w - 4.0,
+                );
+                let clip = ui.painter().with_clip_rect(label_rect);
+                clip.galley(
+                    label_rect.min,
+                    galley,
+                    if active { palette.accent } else { title_color },
+                );
+
+                let resp = resp
+                    .on_hover_text(&target.label)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    actions.push(Action::SetCallScreenShare(Some(target.id.clone())));
+                    *close_picker = true;
+                }
+            }
+        });
+    }
+}
+
 /// One device picker: its title with an icon, and what the machine has.
 struct Picker<'a> {
     salt: &'a str,
@@ -1152,6 +1520,7 @@ fn ringing(
         if answer(ui, Icon::Volume2, fill, tint, &devices_label, palette, true).clicked() {
             app.call_devices_open = !open;
             if !open {
+                app.call_screen_picker_open = false;
                 app.actions.push(Action::RefreshCallDevices);
             }
         }
@@ -1336,6 +1705,17 @@ fn group_live(
             false,
         );
         bottom = pickers.top() - 12.0;
+    } else if app.call_screen_picker_open && call.phase.is_live() {
+        let pickers = screen_picker_panel(
+            ui,
+            app,
+            call,
+            palette,
+            area,
+            controls_row.top() - 16.0,
+            false,
+        );
+        bottom = pickers.top() - 12.0;
     }
     // What moved under the call, between the tiles and the controls.
     let notes_height = notes_height(call);
@@ -1353,7 +1733,7 @@ fn group_live(
     // Those in the call first, then our own camera while it runs, then those
     // only asked to it; past the most a grid holds, the last tile counts the
     // rest.
-    let camera = (call.video && call.camera_on)
+    let camera = (call.video && (call.camera_on || call.screen_sharing))
         .then(|| app.call_local_frame.clone())
         .flatten();
     let mut tiles: Vec<Tile<'_>> = who
@@ -1415,7 +1795,14 @@ fn group_live(
                     "zapfast-call-local",
                     &image,
                 );
-                video_tile(ui, &you, texture, image_size(&image), rect, true);
+                video_tile(
+                    ui,
+                    &you,
+                    texture,
+                    image_size(&image),
+                    rect,
+                    !call.screen_sharing,
+                );
                 if call.muted {
                     muted_badge(ui, palette, rect);
                 }
@@ -1842,6 +2229,10 @@ mod tests {
         let (horizontal_3, width_3) = device_picker_layout(362.0, 3);
         assert!(!horizontal_3);
         assert_eq!(width_3, 260.0);
+
+        let (horizontal_4, width_4) = device_picker_layout(800.0, 4);
+        assert!(horizontal_4);
+        assert_eq!(width_4, PICKER_MAX);
     }
 
     #[test]
@@ -1861,6 +2252,7 @@ mod tests {
             started: Some(Instant::now()),
             muted: false,
             camera_on: false,
+            screen_sharing: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -1869,6 +2261,7 @@ mod tests {
             microphone: None,
             speaker: None,
             camera: None,
+            screen: None,
             group: None,
         });
         app.call_devices = crate::calls::DeviceList {
@@ -1884,6 +2277,7 @@ mod tests {
                 id: "1".to_owned(),
                 label: "USB Camera".to_owned(),
             }],
+            screens: Vec::new(),
         };
 
         let ctx = egui::Context::default();
@@ -1904,14 +2298,60 @@ mod tests {
         // Frame 1: draw live surface
         run_frame(&mut app, Vec::new());
 
-        // Click the Devices button (3rd of 4 buttons in bottom controls row)
+        // Controls row has 5 buttons: Mute (0), Camera (1), Share screen (2), Devices (3), Hang up (4).
         // Note: `controls` calls `ui.add_space(...)` with `item_spacing.x = CONTROL_GAP`,
         // which shifts the row right by `CONTROL_GAP`.
         let controls_y = window.bottom() - PADDING - CONTROL / 2.0;
-        let total_w = 4.0 * CONTROL + 3.0 * CONTROL_GAP;
+        let total_w = 5.0 * CONTROL + 4.0 * CONTROL_GAP;
         let start_x = window.center().x - total_w / 2.0 + CONTROL_GAP;
-        let devices_btn = egui::pos2(
+
+        // Click Share screen button (index 2)
+        let screen_btn = egui::pos2(
             start_x + 2.0 * (CONTROL + CONTROL_GAP) + CONTROL / 2.0,
+            controls_y,
+        );
+        run_frame(&mut app, vec![egui::Event::PointerMoved(screen_btn)]);
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: screen_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: screen_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.call_screen_picker_open,
+            "clicking Share screen button should open the screen/window picker instead of immediately sharing full screen"
+        );
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::RefreshCallScreens)),
+            "opening the screen picker should capture preview thumbnails, got {:?}",
+            app.actions
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::SetCallScreenShare(_))),
+            "opening the screen picker must not start sharing before a target is selected: {:?}",
+            app.actions
+        );
+        app.actions.clear();
+
+        // Click Devices button (index 3)
+        let devices_btn = egui::pos2(
+            start_x + 3.0 * (CONTROL + CONTROL_GAP) + CONTROL / 2.0,
             controls_y,
         );
         run_frame(&mut app, vec![egui::Event::PointerMoved(devices_btn)]);
@@ -1934,8 +2374,8 @@ mod tests {
             }],
         );
         assert!(
-            app.call_devices_open,
-            "clicking Devices button opens the panel"
+            app.call_devices_open && !app.call_screen_picker_open,
+            "clicking Devices button opens the devices panel and closes screen picker"
         );
 
         // Verify the Devices panel stays compact even on a maximized 1920x1080 window.

@@ -261,6 +261,7 @@ impl App {
         self.call_remote_texture = None;
         self.call_member_frames.clear();
         self.call_member_textures.clear();
+        self.call_screen_textures.clear();
     }
 
     /// A video call's newest pictures, from the account the call is on.
@@ -375,6 +376,7 @@ impl App {
         self.call_account = Some(account);
         if finished {
             self.call_devices_open = false;
+            self.call_screen_picker_open = false;
             if !was_live && self.call_surface_until.is_none() {
                 // Nothing was drawn for this call, so there is nothing to
                 // take down or say farewell to.
@@ -495,6 +497,7 @@ impl App {
         self.call_rings = None;
         self.call_popped_out = false;
         self.call_devices_open = false;
+        self.call_screen_picker_open = false;
         self.drop_call_frames();
         self.sync_call_tone();
         self.request_call_repaint();
@@ -759,11 +762,17 @@ impl App {
             Action::StartCall(chat) => self.place_call(chat, false),
             Action::StartVideoCall(chat) => self.place_call(chat, true),
             Action::SetCallCamera(on) => self.send_call_command(Command::SetCallCamera(on)),
+            Action::SetCallScreenShare(target) => {
+                self.send_call_command(Command::SetCallScreenShare(target));
+            }
             Action::SetCallCameraDevice(device) => {
                 self.settings.call_camera = device.clone();
                 self.mark_settings_dirty();
                 self.sync_call_device_preferences();
                 self.send_call_command(Command::SetCallCameraDevice(device));
+            }
+            Action::SetCallScreen(screen) => {
+                self.send_call_command(Command::SetCallScreen(screen));
             }
             Action::AnswerCall => {
                 if let Some(call) = &self.call
@@ -799,6 +808,13 @@ impl App {
                     backend.send(Command::RefreshCallDevices);
                 } else {
                     self.backend.send(Command::RefreshCallDevices);
+                }
+            }
+            Action::RefreshCallScreens => {
+                if let Some(backend) = self.call_backend() {
+                    backend.send(Command::RefreshCallScreens);
+                } else {
+                    self.backend.send(Command::RefreshCallScreens);
                 }
             }
             Action::LeaveCallSurface => self.call_surface_hidden = true,
@@ -937,6 +953,7 @@ mod tests {
             started: (phase == CallPhase::Active).then(Instant::now),
             muted: false,
             camera_on: false,
+            screen_sharing: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -945,6 +962,7 @@ mod tests {
             microphone: None,
             speaker: None,
             camera: None,
+            screen: None,
             group: None,
         }
     }

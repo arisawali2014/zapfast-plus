@@ -3095,14 +3095,20 @@ pub enum Action {
     SetCallMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
+    /// Starts sharing a chosen display/window (`Some(id)`), or stops screen sharing (`None`).
+    SetCallScreenShare(Option<String>),
     /// Rebinds the current call's microphone; `None` is the system default.
     SetCallMicrophone(Option<String>),
     /// Rebinds the current call's speaker; `None` is the system default.
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
+    /// Selects or switches the display shared during the current call.
+    SetCallScreen(Option<String>),
     /// Re-enumerates available microphones, speakers, and cameras.
     RefreshCallDevices,
+    /// Captures thumbnail previews of open displays and application windows.
+    RefreshCallScreens,
     /// Steps away from the full call screen without ending the call.
     LeaveCallSurface,
     /// Opens the full call screen again.

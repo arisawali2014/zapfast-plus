@@ -79,7 +79,7 @@ All extra controls live under the GB sections in Settings and in chat/message co
 - Confirmation dialogs before sending stickers, sending voice notes, or starting calls
 - Option to hide call buttons from the chat header
 - Enhanced voice and video call device switching: switch microphone, speaker, and webcam live during calls or before accepting, save preferred call devices in **Settings → Calls**, responsive compact **Devices** panel for main and pop-out windows, and Windows DirectShow virtual camera support (e.g. NVIDIA Broadcast, OBS Virtual Camera, Streamlabs, VTubeStudio)
-- Planned: built-in cross-platform **Screen Sharing** during voice/video calls (using the call video pipeline across Windows, Linux, and macOS)
+- Built-in cross-platform **Screen Sharing** during voice and video calls (with an interactive monitor & application window thumbnail preview picker on Windows, display capture on macOS/Linux, automatic 1:1 voice-to-video upgrade, non-mirrored local preview, and automatic camera restoration when stopping)
 - Message reminders (15 minutes, 1 hour, or tomorrow) with desktop notifications and in-app banners
 - Forward without the forwarded tag (globally or per dispatch) and forward audio as freshly recorded voice notes (re-encoded to clean Opus PTT without forwarded metadata)
 - Voice changer for voice notes with 8 built-in FFmpeg presets (Robot, Deep, Chipmunk, Echo, Slow, Fast, Underwater, Helium) selectable in the recording strip and previewable before sending
